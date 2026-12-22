@@ -69,7 +69,7 @@ const jidNumber = (jid) => String(jid || '').split('@')[0].replace(/^\+/, '');
 // ─────────────────────────────────────────────────────────────
 
 const COMMANDS_DIR = path.join(__dirname, 'commands');
-const commandCache = new Map(); // name -> absolute file path
+const commandCache = new Map();
 
 const walkCommands = (dir, out = []) => {
     let items;
@@ -146,9 +146,16 @@ try {
 
 module.exports = async (conn, m, accountCtx = {}) => {
     try {
-        if (!m.messages || !m.messages[0]) return;
-        const msg = m.messages[0];
-        if (!msg.message) return;
+        // Handle both raw message (from index.js) and event wrapper
+        let msg;
+        if (m.messages && m.messages[0]) {
+            msg = m.messages[0];
+        } else if (m.key && m.message) {
+            msg = m;
+        } else {
+            return;
+        }
+        if (!msg || !msg.message) return;
 
         const from = msg.key.remoteJid;
         const type = resolveType(msg.message);
@@ -160,8 +167,6 @@ module.exports = async (conn, m, accountCtx = {}) => {
         const isNewsletter = from.endsWith('@newsletter');
 
         // ── OWNER RESOLUTION (multi-account) ──────────────────
-        // Each paired account is the owner of its own instance.
-        // Any number in config.ownerNumber is a super-owner on all instances.
         const accountNumber = accountCtx.accountNumber
             || jidNumber(conn?.user?.id || '');
         const isAccountOwner = Boolean(accountNumber) &&
@@ -169,7 +174,7 @@ module.exports = async (conn, m, accountCtx = {}) => {
         const isSuperOwner = config.ownerNumber.includes(jidNumber(sender));
         const isOwner = isAccountOwner || isSuperOwner || msg.key.fromMe;
 
-        // ── SKIP NEWSLETTER (early, before any side effects) ──
+        // ── SKIP NEWSLETTER ───────────────────────────────────
         if (config.newsletterJid && from === config.newsletterJid) return;
 
         // ── STATUS HANDLING ───────────────────────────────────
