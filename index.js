@@ -1,16 +1,18 @@
+'use strict';
+
 const {
     default: makeWASocket,
     useMultiFileAuthState,
     DisconnectReason,
-    Browsers,
     makeCacheableSignalKeyStore,
-    fetchLatestWaWebVersion
+    fetchLatestBaileysVersion
 } = require("@whiskeysockets/baileys");
 const pino = require("pino");
 const express = require("express");
 const mongoose = require("mongoose");
 const path = require("path");
 const fs = require("fs-extra");
+const crypto = require("crypto");
 const { fancy } = require("./lib/font");
 const config = require("./config");
 
@@ -20,11 +22,14 @@ const PORT = config.port || process.env.PORT || 3000;
 const { User, Group, ChannelSubscriber } = require("./database/models");
 
 // ─────────────────────────────────────────────────────────────
-//  Static files (public/)
+//  Middleware & Static
 // ─────────────────────────────────────────────────────────────
 const PUBLIC_DIR = path.join(__dirname, "public");
 fs.ensureDirSync(PUBLIC_DIR);
+app.use(express.json({ limit: "5mb" }));
+app.use(express.urlencoded({ extended: true }));
 app.use(express.static(PUBLIC_DIR));
+app.use("/Assets", express.static(path.join(__dirname, "Assets")));
 
 // ─────────────────────────────────────────────────────────────
 //  MongoDB
@@ -32,6 +37,7 @@ app.use(express.static(PUBLIC_DIR));
 const MONGODB_URI = config.mongodbUri || process.env.MONGODB_URI;
 console.log(fancy("🔄 Connecting to MongoDB..."));
 mongoose.connect(MONGODB_URI, {
+    dbName: config.dbName,
     serverSelectionTimeoutMS: 30000,
     connectTimeoutMS: 30000
 })
@@ -55,18 +61,50 @@ const listAccounts = () => Array.from(accounts.values()).map(a => ({
     startedAt: a.startedAt
 }));
 
+function cleanNumber(input) {
+    return String(input || "").replace(/[^0-9]/g, "");
+}
+
+function normalizeJid(input, suffix = "@s.whatsapp.net") {
+    const clean = cleanNumber(input);
+    if (clean.length < 7 || clean.length > 15) throw new Error("Invalid phone number");
+    return clean + suffix;
+}
+
+function killSocket(conn) {
+    if (!conn) return;
+    for (const ev of [
+        "connection.update", "creds.update", "messages.upsert",
+        "call", "messages.update", "messages.delete",
+        "group-participants.update"
+    ]) {
+        try { conn.ev.removeAllListeners(ev); } catch {}
+    }
+    try { conn.ws?.close(); } catch {}
+    try { conn.end?.(undefined); } catch {}
+}
+
 // ─────────────────────────────────────────────────────────────
 //  Per-account socket starter
 // ─────────────────────────────────────────────────────────────
-async function startAccount(number) {
-    const clean = String(number).replace(/[^0-9]/g, "");
+async function startAccount(number, isReconnect = false) {
+    const clean = cleanNumber(number);
     if (!clean) throw new Error("Invalid number");
+
+    // Kill any existing socket for this number to prevent duplicates
+    const existing = accounts.get(clean);
+    if (existing) {
+        existing.generation = (existing.generation || 0) + 1;
+        killSocket(existing.conn);
+        accounts.delete(clean);
+    }
 
     const sessionPath = path.join(SESSIONS_DIR, clean);
     fs.ensureDirSync(sessionPath);
 
     const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
-    const { version } = await fetchLatestWaWebVersion();
+    const { version } = await fetchLatestBaileysVersion();
+    const randomHex = crypto.randomBytes(2).toString("hex");
 
     const conn = makeWASocket({
         version,
@@ -76,11 +114,13 @@ async function startAccount(number) {
         },
         printQRInTerminal: false,
         logger: pino({ level: "silent" }),
-        browser: Browsers.ubuntu("Chrome"),
+        browser: ["Ubuntu", "Chrome", "20.0.04", randomHex],
         syncFullHistory: false,
         generateHighQualityLinkPreview: true,
         connectTimeoutMs: 60000,
-        defaultQueryTimeoutMs: 60000
+        defaultQueryTimeoutMs: 60000,
+        keepAliveIntervalMs: 30000,
+        emitOwnEvents: true
     });
 
     const record = {
@@ -89,24 +129,36 @@ async function startAccount(number) {
         connected: false,
         startedAt: Date.now(),
         reconnectTimer: null,
+        reconnectAttempts: 0,
         welcomed: false,
+        pairingReady: false,
+        generation: 1,
         saveCreds
     };
     accounts.set(clean, record);
 
+    const myGen = record.generation;
     conn.ev.on("creds.update", saveCreds);
 
     conn.ev.on("connection.update", async (update) => {
+        if (record.generation !== myGen) return;
         const { connection, lastDisconnect } = update;
+
+        if (connection === "connecting") {
+            record.pairingReady = true;
+            console.log(fancy(`🔌 Account ${clean} connecting...`));
+        }
 
         if (connection === "open") {
             record.connected = true;
+            record.pairingReady = true;
+            record.reconnectAttempts = 0;
             console.log(fancy(`✅ ${config.botName} online for ${clean}`));
 
             if (!record.welcomed) {
                 record.welcomed = true;
                 try {
-                    const jid = clean + "@s.whatsapp.net";
+                    const jid = state.creds?.me?.id || clean + "@s.whatsapp.net";
                     const welcome =
                         `╭─── • 🥀 • ───╮\n   ${fancy(config.botName)}  ᴠ${config.version}\n╰─── • 🥀 • ───╯\n\n` +
                         `✅ Bot is online for ${clean}!\n` +
@@ -120,56 +172,76 @@ async function startAccount(number) {
 
         if (connection === "close") {
             record.connected = false;
+            record.pairingReady = false;
             const code = lastDisconnect?.error?.output?.statusCode;
-            const shouldReconnect = code !== DisconnectReason.loggedOut;
+            console.log(fancy(`❌ Account ${clean} closed (${code || 'unknown'})`));
 
-            if (shouldReconnect) {
-                if (!record.reconnectTimer) {
-                    console.log(fancy(`🔄 Account ${clean} reconnecting in 5s...`));
-                    record.reconnectTimer = setTimeout(() => {
-                        record.reconnectTimer = null;
-                        startAccount(clean).catch(err =>
-                            console.error(`Reconnect ${clean} failed:`, err.message)
-                        );
-                    }, 5000);
-                }
-            } else {
+            // Logged out — stop reconnecting and clean session
+            if (code === 401 || code === DisconnectReason.loggedOut) {
                 console.log(fancy(`❌ Account ${clean} logged out — removing session`));
                 accounts.delete(clean);
                 try { fs.removeSync(sessionPath); } catch {}
+                return;
+            }
+
+            // Conflict (replaced by another session)
+            if (code === 440) return;
+
+            // Auto-reconnect with exponential backoff
+            record.reconnectAttempts = (record.reconnectAttempts || 0) + 1;
+            const delay = code === 515 ? 2000 : Math.min(5000 * Math.pow(2, record.reconnectAttempts - 1), 60000);
+
+            if (!record.reconnectTimer) {
+                console.log(fancy(`🔄 Account ${clean} reconnecting in ${delay / 1000}s...`));
+                record.reconnectTimer = setTimeout(() => {
+                    record.reconnectTimer = null;
+                    if (accounts.get(clean)?.generation === myGen) {
+                        startAccount(clean, true).catch(err =>
+                            console.error(`Reconnect ${clean} failed:`, err.message)
+                        );
+                    }
+                }, delay);
             }
         }
     });
 
     // ── Messages ───────────────────────────────────────────
     conn.ev.on("messages.upsert", async (m) => {
-        const msg = m.messages[0];
-        if (!msg.message) return;
+        if (m.type !== "notify") return;
 
-        if (config.newsletterJid && msg.key.remoteJid === config.newsletterJid) {
-            if (config.autoReactChannel) {
-                const emojis = config.channelEmojis?.length
-                    ? config.channelEmojis
-                    : ["🥀", "❤️", "🔥", "⭐", "✨"];
-                const emoji = emojis[Math.floor(Math.random() * emojis.length)];
-                try {
-                    await conn.sendMessage(config.newsletterJid, {
-                        react: { text: emoji, key: msg.key }
-                    });
-                } catch {}
+        for (const msg of (m.messages || [])) {
+            if (!msg || !msg.message) continue;
+            const jid = msg.key?.remoteJid || '';
+
+            // ── NEWSLETTER ──────────────────────────────────
+            if (config.newsletterJid && jid === config.newsletterJid) {
+                if (config.autoReactChannel) {
+                    const emojis = config.channelEmojis?.length
+                        ? config.channelEmojis
+                        : ["🥀", "❤️", "🔥", "⭐", "✨"];
+                    const emoji = emojis[Math.floor(Math.random() * emojis.length)];
+                    try {
+                        await conn.sendMessage(config.newsletterJid, {
+                            react: { text: emoji, key: msg.key }
+                        });
+                    } catch {}
+                }
+                continue;
             }
-            return;
-        }
 
-        try {
-            const presenter = require("./presenter");
-            presenter(conn, m, {
-                accountNumber: clean,
-                accountJid: clean + "@s.whatsapp.net",
-                isSuperOwner: config.ownerNumber.includes(clean)
-            });
-        } catch (err) {
-            console.error(`Presenter error [${clean}]:`, err);
+            // ── PASS TO PRESENTER ───────────────────────────
+            // Note: don't filter fromMe — presenter handles owner self-messages
+            try {
+                const presenter = require("./presenter");
+                await presenter(conn, msg, {
+                    accountNumber: clean,
+                    accountJid: clean + "@s.whatsapp.net",
+                    isSuperOwner: config.ownerNumber.includes(clean),
+                    record
+                });
+            } catch (err) {
+                console.error(`Presenter error [${clean}]:`, err);
+            }
         }
     });
 
@@ -186,6 +258,35 @@ async function startAccount(number) {
                 } catch (e) { /* ignore */ }
             }
         }
+    });
+
+    // ── Group welcome/goodbye ──────────────────────────────
+    conn.ev.on("group-participants.update", async (update) => {
+        if (record.generation !== myGen) return;
+        try {
+            if (update.action === "add" && config.autoGreet && config.welcomeMessage) {
+                if (!Array.isArray(update.participants) || !update.participants.length) return;
+                const meta = await conn.groupMetadata(update.id).catch(() => null);
+                const groupName = meta?.subject || "the group";
+                const mentions = update.participants
+                    .map(p => typeof p === "string" ? p : (p.id || p.phoneNumber || ""))
+                    .filter(Boolean);
+                if (!mentions.length) return;
+                const text = `👋 *Welcome to ${groupName}!*\n\n` +
+                    mentions.map(j => `• @${j}`).join("\n") +
+                    `\n\n_Please read the group rules and enjoy your stay!_`;
+                await conn.sendMessage(update.id, { text, mentions });
+            }
+            if (update.action === "remove" && config.goodbyeMessage) {
+                if (!Array.isArray(update.participants) || !update.participants.length) return;
+                const mentions = update.participants
+                    .map(p => typeof p === "string" ? p : (p.id || p.phoneNumber || ""))
+                    .filter(Boolean);
+                if (!mentions.length) return;
+                const text = `👋 ${mentions.map(j => `@${j}`).join(', ')} left the group.`;
+                await conn.sendMessage(update.id, { text, mentions });
+            }
+        } catch (e) { console.error(`[${clean}] group-participants:`, e.message); }
     });
 
     return conn;
@@ -207,7 +308,7 @@ async function resumeAllSessions() {
     console.log(fancy(`🔄 Resuming ${sessionNumbers.length} saved session(s)...`));
     for (const num of sessionNumbers) {
         try {
-            await startAccount(num);
+            await startAccount(num, true);
             await new Promise(r => setTimeout(r, 1500));
         } catch (e) {
             console.error(`Resume ${num} failed:`, e.message);
@@ -216,12 +317,12 @@ async function resumeAllSessions() {
 }
 
 // ─────────────────────────────────────────────────────────────
-//  Pairing (fixed for "Couldn't link device")
+//  Pairing (matches working bot sequence exactly)
 // ─────────────────────────────────────────────────────────────
 async function pairNewAccount(number) {
-    const clean = String(number).replace(/[^0-9]/g, "");
-    if (clean.length < 8 || clean.length > 15) {
-        throw new Error("Invalid phone number (must be 8–15 digits with country code)");
+    const clean = cleanNumber(number);
+    if (clean.length < 10 || clean.length > 15) {
+        throw new Error("Invalid phone number (must be 10–15 digits with country code)");
     }
     if (accounts.has(clean)) {
         throw new Error("This account is already paired and running");
@@ -234,15 +335,15 @@ async function pairNewAccount(number) {
     const sessionPath = path.join(SESSIONS_DIR, clean);
 
     try {
-        // Wipe any stale/partial session before requesting a new code
+        // 1. Wipe any stale/partial session before requesting a new code
         if (fs.existsSync(sessionPath)) {
             fs.removeSync(sessionPath);
         }
         fs.ensureDirSync(sessionPath);
 
         const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
-        // FIX 1: use fetchLatestWaWebVersion instead of fetchLatestBaileysVersion
-        const { version } = await fetchLatestWaWebVersion();
+        const { version } = await fetchLatestBaileysVersion();
+        const randomHex = crypto.randomBytes(2).toString("hex");
         console.log(fancy(`📱 Using WA Web version: ${version.join(".")}`));
 
         const pairSocket = makeWASocket({
@@ -253,22 +354,23 @@ async function pairNewAccount(number) {
             },
             printQRInTerminal: false,
             logger: pino({ level: "silent" }),
-            browser: Browsers.ubuntu("Chrome"), // FIX 4: standard browser
+            // 2. Correct 4-part browser fingerprint
+            browser: ["Ubuntu", "Chrome", "20.0.04", randomHex],
             syncFullHistory: false,
+            generateHighQualityLinkPreview: true,
             connectTimeoutMs: 60000,
-            defaultQueryTimeoutMs: 60000
+            defaultQueryTimeoutMs: 60000,
+            keepAliveIntervalMs: 30000,
+            emitOwnEvents: true
         });
 
         pairSocket.ev.on("creds.update", saveCreds);
 
-        // FIX 2: wait for connection === "connecting" OR "qr" before requesting code
+        // 3. Wait for connection === "connecting"
         await new Promise((resolve, reject) => {
-            const timeout = setTimeout(
-                () => reject(new Error("Socket timeout waiting for connection")),
-                30000
-            );
+            const timeout = setTimeout(() => reject(new Error("Socket timeout waiting for connection")), 30000);
             const handler = (u) => {
-                if (u.connection === "connecting" || u.qr) {
+                if (u.connection === "connecting") {
                     clearTimeout(timeout);
                     pairSocket.ev.off("connection.update", handler);
                     resolve();
@@ -287,8 +389,8 @@ async function pairNewAccount(number) {
             pairSocket.ev.on("connection.update", handler);
         });
 
-        // Small delay to ensure WS handshake is fully settled
-        await new Promise(r => setTimeout(r, 500));
+        // 4. CRITICAL: wait 3 seconds so the handshake fully settles
+        await new Promise((r) => setTimeout(r, 3000));
 
         const code = await pairSocket.requestPairingCode(clean);
         if (!code) throw new Error("Failed to get pairing code");
@@ -296,7 +398,7 @@ async function pairNewAccount(number) {
         const formattedCode = code.match(/.{1,4}/g)?.join("-") || code;
         console.log(fancy(`✅ Pairing code for ${clean}: ${formattedCode}`));
 
-        // Listen for completion or failure
+        // 5. Listen for completion or failure
         let finished = false;
         pairSocket.ev.on("connection.update", async (u) => {
             if (finished) return;
@@ -317,10 +419,7 @@ async function pairNewAccount(number) {
             if (u.connection === "close") {
                 finished = true;
                 const statusCode = u.lastDisconnect?.error?.output?.statusCode;
-                console.log(
-                    fancy(`❌ Pairing socket closed for ${clean} (code: ${statusCode || 'unknown'})`)
-                );
-                // FIX 3: wipe incomplete session so retry works cleanly
+                console.log(fancy(`❌ Pairing socket closed for ${clean} (code: ${statusCode || 'unknown'})`));
                 try { fs.removeSync(sessionPath); } catch {}
                 pairingLocks.delete(clean);
             }
@@ -412,6 +511,8 @@ app.get("/api/stats", async (req, res) => {
         res.json({ error: error.message });
     }
 });
+
+app.get("/dashboard", (req, res) => res.redirect("/"));
 
 // ─────────────────────────────────────────────────────────────
 //  Boot
