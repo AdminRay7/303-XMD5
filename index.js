@@ -4,7 +4,7 @@ const {
     DisconnectReason,
     Browsers,
     makeCacheableSignalKeyStore,
-    fetchLatestBaileysVersion
+    fetchLatestWaWebVersion
 } = require("@whiskeysockets/baileys");
 const pino = require("pino");
 const express = require("express");
@@ -66,7 +66,7 @@ async function startAccount(number) {
     fs.ensureDirSync(sessionPath);
 
     const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
-    const { version } = await fetchLatestBaileysVersion();
+    const { version } = await fetchLatestWaWebVersion();
 
     const conn = makeWASocket({
         version,
@@ -76,7 +76,7 @@ async function startAccount(number) {
         },
         printQRInTerminal: false,
         logger: pino({ level: "silent" }),
-        browser: Browsers.macOS("Safari"),
+        browser: Browsers.ubuntu("Chrome"),
         syncFullHistory: false,
         generateHighQualityLinkPreview: true,
         connectTimeoutMs: 60000,
@@ -216,12 +216,12 @@ async function resumeAllSessions() {
 }
 
 // ─────────────────────────────────────────────────────────────
-//  Pairing
+//  Pairing (fixed for "Couldn't link device")
 // ─────────────────────────────────────────────────────────────
 async function pairNewAccount(number) {
     const clean = String(number).replace(/[^0-9]/g, "");
     if (clean.length < 8 || clean.length > 15) {
-        throw new Error("Invalid phone number");
+        throw new Error("Invalid phone number (must be 8–15 digits with country code)");
     }
     if (accounts.has(clean)) {
         throw new Error("This account is already paired and running");
@@ -231,12 +231,19 @@ async function pairNewAccount(number) {
     }
     pairingLocks.set(clean, true);
 
+    const sessionPath = path.join(SESSIONS_DIR, clean);
+
     try {
-        const sessionPath = path.join(SESSIONS_DIR, clean);
+        // Wipe any stale/partial session before requesting a new code
+        if (fs.existsSync(sessionPath)) {
+            fs.removeSync(sessionPath);
+        }
         fs.ensureDirSync(sessionPath);
 
         const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
-        const { version } = await fetchLatestBaileysVersion();
+        // FIX 1: use fetchLatestWaWebVersion instead of fetchLatestBaileysVersion
+        const { version } = await fetchLatestWaWebVersion();
+        console.log(fancy(`📱 Using WA Web version: ${version.join(".")}`));
 
         const pairSocket = makeWASocket({
             version,
@@ -246,7 +253,7 @@ async function pairNewAccount(number) {
             },
             printQRInTerminal: false,
             logger: pino({ level: "silent" }),
-            browser: Browsers.macOS("Safari"),
+            browser: Browsers.ubuntu("Chrome"), // FIX 4: standard browser
             syncFullHistory: false,
             connectTimeoutMs: 60000,
             defaultQueryTimeoutMs: 60000
@@ -254,19 +261,34 @@ async function pairNewAccount(number) {
 
         pairSocket.ev.on("creds.update", saveCreds);
 
+        // FIX 2: wait for connection === "connecting" OR "qr" before requesting code
         await new Promise((resolve, reject) => {
-            const timeout = setTimeout(() => reject(new Error("Socket timeout")), 30000);
-            pairSocket.ev.on("connection.update", (u) => {
-                if (u.connection === "open" || u.qr) {
+            const timeout = setTimeout(
+                () => reject(new Error("Socket timeout waiting for connection")),
+                30000
+            );
+            const handler = (u) => {
+                if (u.connection === "connecting" || u.qr) {
                     clearTimeout(timeout);
+                    pairSocket.ev.off("connection.update", handler);
                     resolve();
                 }
                 if (u.connection === "close") {
                     clearTimeout(timeout);
-                    reject(new Error("Socket closed during pairing"));
+                    pairSocket.ev.off("connection.update", handler);
+                    const code = u.lastDisconnect?.error?.output?.statusCode;
+                    reject(new Error(
+                        code === DisconnectReason.loggedOut
+                            ? "Session logged out"
+                            : "Connection closed during pairing"
+                    ));
                 }
-            });
+            };
+            pairSocket.ev.on("connection.update", handler);
         });
+
+        // Small delay to ensure WS handshake is fully settled
+        await new Promise(r => setTimeout(r, 500));
 
         const code = await pairSocket.requestPairingCode(clean);
         if (!code) throw new Error("Failed to get pairing code");
@@ -274,23 +296,37 @@ async function pairNewAccount(number) {
         const formattedCode = code.match(/.{1,4}/g)?.join("-") || code;
         console.log(fancy(`✅ Pairing code for ${clean}: ${formattedCode}`));
 
+        // Listen for completion or failure
+        let finished = false;
         pairSocket.ev.on("connection.update", async (u) => {
+            if (finished) return;
+
             if (u.connection === "open") {
+                finished = true;
+                console.log(fancy(`✅ Pairing complete for ${clean}`));
                 try { pairSocket.end(undefined); } catch {}
                 await new Promise(r => setTimeout(r, 1000));
-                try { await startAccount(clean); }
-                catch (e) { console.error(`Post-pair start failed for ${clean}:`, e.message); }
+                try {
+                    await startAccount(clean);
+                } catch (e) {
+                    console.error(`Post-pair start failed for ${clean}:`, e.message);
+                }
                 pairingLocks.delete(clean);
             }
+
             if (u.connection === "close") {
-                const code = u.lastDisconnect?.error?.output?.statusCode;
-                if (code === DisconnectReason.loggedOut) {
-                    try { fs.removeSync(sessionPath); } catch {}
-                }
+                finished = true;
+                const statusCode = u.lastDisconnect?.error?.output?.statusCode;
+                console.log(
+                    fancy(`❌ Pairing socket closed for ${clean} (code: ${statusCode || 'unknown'})`)
+                );
+                // FIX 3: wipe incomplete session so retry works cleanly
+                try { fs.removeSync(sessionPath); } catch {}
                 pairingLocks.delete(clean);
             }
         });
 
+        // Save user record (non-blocking)
         try {
             if (mongoose.connection.readyState === 1) {
                 await User.findOneAndUpdate(
@@ -312,7 +348,7 @@ async function pairNewAccount(number) {
         return formattedCode;
     } catch (err) {
         pairingLocks.delete(clean);
-        try { fs.removeSync(path.join(SESSIONS_DIR, clean)); } catch {}
+        try { fs.removeSync(sessionPath); } catch {}
         throw err;
     }
 }
