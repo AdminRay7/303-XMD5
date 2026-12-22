@@ -98,13 +98,11 @@ const rebuildCommandCache = () => {
 const loadCommand = (name) => {
     const file = commandCache.get(String(name).toLowerCase());
     if (!file) return null;
-    // Always bust require cache so edits take effect immediately
     try { delete require.cache[require.resolve(file)]; }
     catch { /* ignore */ }
     return require(file);
 };
 
-// Initial build + watch
 rebuildCommandCache();
 
 let reloadTimer;
@@ -112,7 +110,7 @@ const scheduleReload = () => {
     clearTimeout(reloadTimer);
     reloadTimer = setTimeout(() => {
         rebuildCommandCache();
-        console.log(`[commands] hot-reloaded ${commandCache.size} commands`);
+        console.log(fancy(`[commands] hot-reloaded ${commandCache.size} commands`));
     }, 150);
 };
 
@@ -120,9 +118,8 @@ try {
     fs.watch(COMMANDS_DIR, { recursive: true }, (event, filename) => {
         if (filename && filename.endsWith('.js')) scheduleReload();
     });
-    console.log(`[commands] watching ${COMMANDS_DIR} (${commandCache.size} loaded)`);
+    console.log(fancy(`[commands] watching ${COMMANDS_DIR} (${commandCache.size} loaded)`));
 } catch {
-    // Fallback: watch each subdirectory individually
     try {
         const dirs = new Set();
         const collectDirs = (d) => {
@@ -137,7 +134,7 @@ try {
         for (const d of dirs) {
             fs.watch(d, () => scheduleReload());
         }
-        console.log(`[commands] watching ${dirs.size} dirs (${commandCache.size} loaded)`);
+        console.log(fancy(`[commands] watching ${dirs.size} dirs (${commandCache.size} loaded)`));
     } catch (e) {
         console.error('[commands] watch failed:', e.message);
     }
@@ -147,7 +144,7 @@ try {
 //  Main presenter
 // ─────────────────────────────────────────────────────────────
 
-module.exports = async (conn, m) => {
+module.exports = async (conn, m, accountCtx = {}) => {
     try {
         if (!m.messages || !m.messages[0]) return;
         const msg = m.messages[0];
@@ -161,9 +158,18 @@ module.exports = async (conn, m) => {
         const isGroup = from.endsWith('@g.us');
         const isStatus = from === 'status@broadcast';
         const isNewsletter = from.endsWith('@newsletter');
-        const isOwner = config.ownerNumber.includes(jidNumber(sender)) || msg.key.fromMe;
 
-        // ── SKIP NEWSLETTER ───────────────────────────────────
+        // ── OWNER RESOLUTION (multi-account) ──────────────────
+        // Each paired account is the owner of its own instance.
+        // Any number in config.ownerNumber is a super-owner on all instances.
+        const accountNumber = accountCtx.accountNumber
+            || jidNumber(conn?.user?.id || '');
+        const isAccountOwner = Boolean(accountNumber) &&
+            jidNumber(sender) === accountNumber;
+        const isSuperOwner = config.ownerNumber.includes(jidNumber(sender));
+        const isOwner = isAccountOwner || isSuperOwner || msg.key.fromMe;
+
+        // ── SKIP NEWSLETTER (early, before any side effects) ──
         if (config.newsletterJid && from === config.newsletterJid) return;
 
         // ── STATUS HANDLING ───────────────────────────────────
@@ -258,7 +264,7 @@ module.exports = async (conn, m) => {
             catch (error) { console.error('Auto read error:', error.message); }
         }
 
-        // ── AUTO REACT ────────────────────────────────────────
+        // ── AUTO REACT (private DMs only) ─────────────────────
         if (config.autoReact && !msg.key.fromMe && !isGroup && !isNewsletter) {
             try {
                 const reactions = ['🥀', '❤️', '🔥', '⭐', '✨'];
@@ -314,7 +320,7 @@ module.exports = async (conn, m) => {
 
                     await conn.sendMessage(from, {
                         text: fancy(
-                            `╭── • 🥀 • ──╮\n  ${fancy('ᴄʜᴀɴɴᴇʟ ꜱᴜʙꜱᴄʀɪᴘᴛɪᴏɴ')}\n╰── • 🥀 • ──╯\n\n✅ Auto-subscribed!\n\n🔗 ${config.channelLink}\n\nYou can now use all features.`
+                            `╭── • 🥀 • ──╮\n  ${fancy('ᴄʜᴀɴɴᴇʟ ꜱᴜʙꜱᴄʀɪᴘᴛɪᴏɴ')}\n╰── • 🥀 • ──╯\n\n✅ Auto-subscribed!\n\n🔗 ${config.channelLink}\n\nYou can now use all features of ${config.botName}.`
                         )
                     });
 
@@ -466,7 +472,7 @@ module.exports = async (conn, m) => {
             }
         }
 
-        // ── AI CHATBOT ────────────────────────────────────────
+        // ── AI CHATBOT (DM only, cooldown) ────────────────────
         if (!isCmd && !msg.key.fromMe && !isGroup && !isNewsletter &&
             body && body.trim().length > 1 && config.aiModel) {
 
@@ -525,6 +531,9 @@ module.exports = async (conn, m) => {
                         sender,
                         fancy,
                         isOwner,
+                        isAccountOwner,
+                        isSuperOwner,
+                        accountNumber,
                         pushname,
                         config,
                         conn,
