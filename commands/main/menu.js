@@ -15,7 +15,22 @@ function runtime(seconds) {
     return `${hours}h ${minutes}m ${secs}s`;
 }
 
-// Recursively scan commands/ (walks subfolders like commands/main, commands/general, etc.)
+// Resolve Assets/menu.jpg (checks root/Assets and root/assets and inside commands)
+function getMenuImagePath() {
+    const candidates = [
+        path.join(__dirname, '..', '..', 'Assets', 'menu.jpg'),
+        path.join(__dirname, '..', '..', 'assets', 'menu.jpg'),
+        path.join(__dirname, '..', 'Assets', 'menu.jpg'),
+        path.join(process.cwd(), 'Assets', 'menu.jpg'),
+        path.join(process.cwd(), 'assets', 'menu.jpg')
+    ];
+    for (const p of candidates) {
+        if (fs.existsSync(p)) return p;
+    }
+    return null;
+}
+
+// Recursively scan commands/ (walks subfolders like commands/main, etc.)
 function loadCategoriesFromFolder() {
     const root = path.join(__dirname, '..'); // commands/
     const files = [];
@@ -49,14 +64,12 @@ function loadCategoriesFromFolder() {
             continue;
         }
 
-        // Support both `{ name, execute }` and bare function exports
         const executeFn = typeof mod === 'function' ? mod : mod?.execute;
         if (typeof executeFn !== 'function') continue;
 
         const name = String(mod?.name || path.basename(filePath, '.js')).toLowerCase();
         if (!name) continue;
 
-        // Don't list menu commands themselves
         if (name === 'menu' || name === 'menu2' || name === 'menu3') continue;
         if (seen.has(name)) continue;
         seen.add(name);
@@ -93,11 +106,18 @@ module.exports = {
             const channelLink = config.channelLink || '';
             const footerText = config.footer || botName;
 
-            // Optional image for cards
-            const imagePath = path.join(__dirname, '..', '..', 'public', 'assets', 'bot_image.jpg');
+            // ── Load Assets/menu.jpg ─────────────────────────
+            const imagePath = getMenuImagePath();
             let imageBuffer = null;
-            if (fs.existsSync(imagePath)) {
-                imageBuffer = fs.readFileSync(imagePath);
+            if (imagePath) {
+                try {
+                    imageBuffer = fs.readFileSync(imagePath);
+                    console.log(`[menu] loaded image: ${imagePath}`);
+                } catch (e) {
+                    console.error(`[menu] image read failed (${imagePath}):`, e.message);
+                }
+            } else {
+                console.warn('[menu] Assets/menu.jpg not found — sending text-only cards');
             }
 
             let menuImage = null;
@@ -113,10 +133,7 @@ module.exports = {
                 }
             }
 
-            // Auto-load categories
             const categories = loadCategoriesFromFolder();
-
-            // Build cards
             const cards = [];
 
             // Card 1: Bot info
@@ -200,19 +217,35 @@ ${cmdList}╚━━━━━━━━━━━━━━━━━━━✦`;
 
         } catch (error) {
             console.error('❌ Menu error:', error.message);
-            // Fallback: plain text menu
+
+            // Fallback: plain text menu (also tries to attach image if available)
             try {
                 const botName = config.botName || '303-XMD';
                 const prefix = config.prefix || '.';
+                const owner = config.ownerName || 'mr presenter';
                 const categories = loadCategoriesFromFolder();
+
                 let text = `✨ *${botName} MENU* ✨\n\n`;
+                text += `👤 User: ${pushname || 'Unknown'}\n`;
+                text += `👑 Role: ${isOwner ? 'Owner' : 'User'}\n`;
+                text += `⏱️ Runtime: ${runtime(process.uptime())}\n\n`;
+
                 for (const cat of categories) {
                     text += `╭─「 ${cat.name} 」\n`;
                     cat.commands.forEach(c => { text += `│ • ${prefix}${c}\n`; });
                     text += '╰──────────\n\n';
                 }
-                text += `_${config.footer || botName}_`;
-                await conn.sendMessage(from, { text }, { quoted: msg });
+                text += `_${footerText} • ${owner}_`;
+
+                const imagePath = getMenuImagePath();
+                if (imagePath && fs.existsSync(imagePath)) {
+                    await conn.sendMessage(from, {
+                        image: fs.readFileSync(imagePath),
+                        caption: text
+                    }, { quoted: msg });
+                } else {
+                    await conn.sendMessage(from, { text }, { quoted: msg });
+                }
             } catch (e2) {
                 await conn.sendMessage(from, {
                     text: '❌ Menu failed to load. Please try again.'
@@ -221,10 +254,8 @@ ${cmdList}╚━━━━━━━━━━━━━━━━━━━✦`;
         }
     },
 
-    // Optional button handler
     async handleButton(conn, msg, buttonId, { from }) {
         if (buttonId === 'menu_refresh') {
-            // Re-run menu
             await module.exports.execute(conn, msg, [], { from });
         }
     }
