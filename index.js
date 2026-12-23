@@ -2,11 +2,12 @@
 
 const {
     default: makeWASocket,
-    useMultiFileAuthState,
     DisconnectReason,
     makeCacheableSignalKeyStore,
     fetchLatestBaileysVersion
 } = require("@whiskeysockets/baileys");
+const { MongoClient } = require("mongodb");
+const { useMongoDBAuthState } = require("./lib/mongoAuthState");
 const pino = require("pino");
 const express = require("express");
 const mongoose = require("mongoose");
@@ -32,24 +33,42 @@ app.use(express.static(PUBLIC_DIR));
 app.use("/Assets", express.static(path.join(__dirname, "Assets")));
 
 // ─────────────────────────────────────────────────────────────
-//  MongoDB
+//  MongoDB (Mongoose + Native Client for Auth State)
 // ─────────────────────────────────────────────────────────────
 const MONGODB_URI = config.mongodbUri || process.env.MONGODB_URI;
+const DB_NAME = config.dbName || "303xmd";
+
+let mongoClient = null;
+let mongoClientReady = null;
+let dbReady = false;
+
+async function ensureMongoClient() {
+    if (mongoClientReady) return mongoClientReady;
+    mongoClientReady = (async () => {
+        const c = new MongoClient(MONGODB_URI);
+        await c.connect();
+        mongoClient = c;
+        console.log(fancy("✅ MongoDB session store connected."));
+        return c;
+    })();
+    return mongoClientReady;
+}
+
 console.log(fancy("🔄 Connecting to MongoDB..."));
 mongoose.connect(MONGODB_URI, {
-    dbName: config.dbName,
+    dbName: DB_NAME,
     serverSelectionTimeoutMS: 30000,
     connectTimeoutMS: 30000
 })
-.then(() => console.log(fancy("✅ database connected: insidious is eternal.")))
+.then(() => {
+    dbReady = true;
+    console.log(fancy("✅ database connected: insidious is eternal."));
+})
 .catch(err => console.error("DB Connection Error:", err));
 
 // ─────────────────────────────────────────────────────────────
 //  Multi-account registry
 // ─────────────────────────────────────────────────────────────
-const SESSIONS_DIR = path.join(__dirname, "sessions");
-fs.ensureDirSync(SESSIONS_DIR);
-
 const accounts = new Map();
 const pairingLocks = new Map();
 
@@ -85,7 +104,7 @@ function killSocket(conn) {
 }
 
 // ─────────────────────────────────────────────────────────────
-//  Socket options (shared between startAccount and pairing)
+//  Socket options
 // ─────────────────────────────────────────────────────────────
 function buildSocketOptions(version) {
     const randomHex = crypto.randomBytes(2).toString("hex");
@@ -104,7 +123,7 @@ function buildSocketOptions(version) {
 }
 
 // ─────────────────────────────────────────────────────────────
-//  Per-account socket starter
+//  Per-account socket starter (MongoDB auth)
 // ─────────────────────────────────────────────────────────────
 async function startAccount(number, isReconnect = false) {
     const clean = cleanNumber(number);
@@ -117,10 +136,9 @@ async function startAccount(number, isReconnect = false) {
         accounts.delete(clean);
     }
 
-    const sessionPath = path.join(SESSIONS_DIR, clean);
-    fs.ensureDirSync(sessionPath);
-
-    const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
+    await ensureMongoClient();
+    const collection = mongoClient.db(DB_NAME).collection(`authState_${clean}`);
+    const { state, saveCreds } = await useMongoDBAuthState(collection);
     const { version } = await fetchLatestBaileysVersion();
 
     const opts = buildSocketOptions(version);
@@ -142,7 +160,8 @@ async function startAccount(number, isReconnect = false) {
         welcomed: false,
         pairingReady: false,
         generation: 1,
-        saveCreds
+        saveCreds,
+        collection
     };
     accounts.set(clean, record);
 
@@ -186,9 +205,9 @@ async function startAccount(number, isReconnect = false) {
             console.log(fancy(`❌ Account ${clean} closed (${code || 'unknown'})`));
 
             if (code === 401 || code === DisconnectReason.loggedOut) {
-                console.log(fancy(`❌ Account ${clean} logged out — removing session`));
+                console.log(fancy(`❌ Account ${clean} logged out — removing Mongo session`));
                 accounts.delete(clean);
-                try { fs.removeSync(sessionPath); } catch {}
+                try { await collection.deleteMany({}); } catch {}
                 return;
             }
 
@@ -298,31 +317,33 @@ async function startAccount(number, isReconnect = false) {
 }
 
 // ─────────────────────────────────────────────────────────────
-//  Auto-resume saved sessions
+//  Auto-resume saved sessions from MongoDB
 // ─────────────────────────────────────────────────────────────
 async function resumeAllSessions() {
-    const dirs = fs.readdirSync(SESSIONS_DIR);
-    const sessionNumbers = dirs.filter(d => {
-        const p = path.join(SESSIONS_DIR, d);
-        try {
-            return fs.statSync(p).isDirectory()
-                && fs.existsSync(path.join(p, "creds.json"));
-        } catch { return false; }
-    });
+    try {
+        await ensureMongoClient();
+        const collections = await mongoClient.db(DB_NAME).listCollections().toArray();
+        const sessionNumbers = collections
+            .map(c => c.name)
+            .filter(name => name.startsWith("authState_"))
+            .map(name => name.replace("authState_", ""));
 
-    console.log(fancy(`🔄 Resuming ${sessionNumbers.length} saved session(s)...`));
-    for (const num of sessionNumbers) {
-        try {
-            await startAccount(num, true);
-            await new Promise(r => setTimeout(r, 1500));
-        } catch (e) {
-            console.error(`Resume ${num} failed:`, e.message);
+        console.log(fancy(`🔄 Resuming ${sessionNumbers.length} saved session(s) from MongoDB...`));
+        for (const num of sessionNumbers) {
+            try {
+                await startAccount(num, true);
+                await new Promise(r => setTimeout(r, 1500));
+            } catch (e) {
+                console.error(`Resume ${num} failed:`, e.message);
+            }
         }
+    } catch (e) {
+        console.error("resumeAllSessions error:", e.message);
     }
 }
 
 // ─────────────────────────────────────────────────────────────
-//  Pairing (Baileys 6.x — with 515 restartRequired fix)
+//  Pairing (Baileys 6.x + MongoDB Auth + 515 fix)
 // ─────────────────────────────────────────────────────────────
 async function pairNewAccount(number) {
     const clean = cleanNumber(number);
@@ -337,15 +358,13 @@ async function pairNewAccount(number) {
     }
     pairingLocks.set(clean, true);
 
-    const sessionPath = path.join(SESSIONS_DIR, clean);
-
     try {
-        if (fs.existsSync(sessionPath)) {
-            fs.removeSync(sessionPath);
-        }
-        fs.ensureDirSync(sessionPath);
+        await ensureMongoClient();
+        const collection = mongoClient.db(DB_NAME).collection(`authState_${clean}`);
+        // Wipe stale pairing state for this number before starting
+        await collection.deleteMany({});
 
-        const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
+        const { state, saveCreds } = await useMongoDBAuthState(collection);
         const { version } = await fetchLatestBaileysVersion();
         console.log(fancy(`📱 Using WA Web version: ${version.join(".")}`));
 
@@ -404,7 +423,7 @@ async function pairNewAccount(number) {
             if (u.connection === "close") {
                 const statusCode = u.lastDisconnect?.error?.output?.statusCode;
 
-                // 🔑 515 = restartRequired → pairing SUCCEEDED, do NOT delete session
+                // 515 = restartRequired → pairing SUCCEEDED, keep Mongo session
                 if (statusCode === 515) {
                     finished = true;
                     console.log(fancy(`✅ Pairing accepted for ${clean} (515) — reconnecting...`));
@@ -424,7 +443,7 @@ async function pairNewAccount(number) {
                 console.log(fancy(
                     `❌ Pairing socket closed for ${clean} (code: ${statusCode || 'unknown'})`
                 ));
-                try { fs.removeSync(sessionPath); } catch {}
+                try { await collection.deleteMany({}); } catch {}
                 pairingLocks.delete(clean);
             }
         });
@@ -450,7 +469,11 @@ async function pairNewAccount(number) {
         return formattedCode;
     } catch (err) {
         pairingLocks.delete(clean);
-        try { fs.removeSync(sessionPath); } catch {}
+        try {
+            if (mongoClient) {
+                await mongoClient.db(DB_NAME).collection(`authState_${clean}`).deleteMany({});
+            }
+        } catch {}
         throw err;
     }
 }
@@ -524,6 +547,12 @@ app.get("/dashboard", (req, res) => res.redirect("/"));
     console.log(fancy(`🚀 Starting ${config.botName} v${config.version}...`));
     console.log(fancy(`👑 Owner: ${config.ownerName} (${config.ownerNumber.join(", ")})`));
     console.log(fancy(`📌 Prefix: ${config.prefix}`));
+
+    // Wait up to 20s for Mongoose DB to be ready before restoring sessions
+    for (let i = 0; i < 20 && !dbReady; i++) {
+        await new Promise(r => setTimeout(r, 1000));
+    }
+
     await resumeAllSessions();
 
     app.listen(PORT, () => {
