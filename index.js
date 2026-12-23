@@ -322,7 +322,7 @@ async function resumeAllSessions() {
 }
 
 // ─────────────────────────────────────────────────────────────
-//  Pairing (Baileys 6.x — matching working reference)
+//  Pairing (Baileys 6.x — with 515 restartRequired fix)
 // ─────────────────────────────────────────────────────────────
 async function pairNewAccount(number) {
     const clean = cleanNumber(number);
@@ -360,7 +360,7 @@ async function pairNewAccount(number) {
 
         pairSocket.ev.on("creds.update", saveCreds);
 
-        // Wait for the socket to signal ready (poll pattern from working code)
+        // Wait for socket to signal ready
         let waited = 0;
         let pairingReady = false;
         pairSocket.ev.on("connection.update", (u) => {
@@ -373,13 +373,11 @@ async function pairNewAccount(number) {
         }
         if (!pairingReady) throw new Error("Socket not ready");
 
-        // 3-second settle delay (exact pattern from working code)
         await new Promise((r) => setTimeout(r, 3000));
 
         const code = await pairSocket.requestPairingCode(clean);
         if (!code) throw new Error("Failed to get pairing code");
 
-        // Save creds immediately after requesting code (critical fix)
         try { await saveCreds(); } catch (e) { console.error("saveCreds:", e.message); }
 
         const formattedCode = code.match(/.{1,4}/g)?.join("-") || code;
@@ -400,11 +398,29 @@ async function pairNewAccount(number) {
                     console.error(`Post-pair start failed for ${clean}:`, e.message);
                 }
                 pairingLocks.delete(clean);
+                return;
             }
 
             if (u.connection === "close") {
-                finished = true;
                 const statusCode = u.lastDisconnect?.error?.output?.statusCode;
+
+                // 🔑 515 = restartRequired → pairing SUCCEEDED, do NOT delete session
+                if (statusCode === 515) {
+                    finished = true;
+                    console.log(fancy(`✅ Pairing accepted for ${clean} (515) — reconnecting...`));
+                    try { pairSocket.end(undefined); } catch {}
+                    try { await saveCreds(); } catch (e) { console.error("saveCreds:", e.message); }
+                    await new Promise(r => setTimeout(r, 1500));
+                    pairingLocks.delete(clean);
+                    try {
+                        await startAccount(clean);
+                    } catch (e) {
+                        console.error(`Post-pair start failed for ${clean}:`, e.message);
+                    }
+                    return;
+                }
+
+                finished = true;
                 console.log(fancy(
                     `❌ Pairing socket closed for ${clean} (code: ${statusCode || 'unknown'})`
                 ));
