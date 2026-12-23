@@ -15,7 +15,6 @@ function runtime(seconds) {
     return `${hours}h ${minutes}m ${secs}s`;
 }
 
-// Resolve Assets/menu.jpg (checks root/Assets and root/assets and inside commands)
 function getMenuImagePath() {
     const candidates = [
         path.join(__dirname, '..', '..', 'Assets', 'menu.jpg'),
@@ -30,7 +29,6 @@ function getMenuImagePath() {
     return null;
 }
 
-// Recursively scan commands/ (walks subfolders like commands/main, etc.)
 function loadCategoriesFromFolder() {
     const root = path.join(__dirname, '..'); // commands/
     const files = [];
@@ -98,30 +96,22 @@ module.exports = {
     execute: async (conn, msg, args, ctx) => {
         const { from, sender, isOwner, pushname } = ctx;
 
-        try {
-            const botName = config.botName || '303-XMD';
-            const prefix = config.prefix || '.';
-            const owner = config.ownerName || 'mr presenter';
-            const version = config.version || '2.0.0';
-            const channelLink = config.channelLink || '';
-            const footerText = config.footer || botName;
+        const botName = config.botName || '303-XMD';
+        const prefix = config.prefix || '.';
+        const owner = config.ownerName || 'mr presenter';
+        const version = config.version || '2.0.0';
+        const channelLink = config.channelLink || '';
+        const footerText = config.footer || botName;
 
-            // ── Load Assets/menu.jpg ─────────────────────────
-            const imagePath = getMenuImagePath();
-            let imageBuffer = null;
-            if (imagePath) {
-                try {
-                    imageBuffer = fs.readFileSync(imagePath);
-                    console.log(`[menu] loaded image: ${imagePath}`);
-                } catch (e) {
-                    console.error(`[menu] image read failed (${imagePath}):`, e.message);
-                }
-            } else {
-                console.warn('[menu] Assets/menu.jpg not found — sending text-only cards');
-            }
+        const categories = loadCategoriesFromFolder();
 
-            let menuImage = null;
-            if (imageBuffer) {
+        // ── Build cards exactly like original ────────────────
+        let menuImage = null;
+        const imagePath = getMenuImagePath();
+        if (imagePath) {
+            try {
+                const imageBuffer = fs.readFileSync(imagePath);
+                console.log(`[menu] loaded image: ${imagePath}`);
                 try {
                     const content = await generateWAMessageContent(
                         { image: imageBuffer },
@@ -131,13 +121,16 @@ module.exports = {
                 } catch (e) {
                     console.error('Menu image upload failed:', e.message);
                 }
+            } catch (e) {
+                console.error(`[menu] image read failed (${imagePath}):`, e.message);
             }
+        } else {
+            console.warn('[menu] Assets/menu.jpg not found — sending text-only cards');
+        }
 
-            const categories = loadCategoriesFromFolder();
-            const cards = [];
+        const cards = [];
 
-            // Card 1: Bot info
-            const infoDesc =
+        const infoDesc =
 `╔══[✦${botName}✦]══╗
 ║✦ ↳ *NAME:* 🔥${botName}🔥
 ║✦ ↳ *USER:* ${pushname || 'Unknown'}
@@ -148,13 +141,42 @@ module.exports = {
 ║✦ ↳ *PREFIX:* ${prefix}
 ╚═══════✦═══════╝`;
 
+        cards.push({
+            header: {
+                title: `${botName} INFO`,
+                hasMediaAttachment: !!menuImage,
+                ...(menuImage ? { imageMessage: menuImage } : {})
+            },
+            body: { text: infoDesc },
+            footer: { text: 'Swipe ➡️' },
+            nativeFlowMessage: {
+                buttons: channelLink ? [{
+                    name: 'cta_url',
+                    buttonParamsJson: JSON.stringify({
+                        display_text: '📢 Channel',
+                        url: channelLink
+                    })
+                }] : []
+            }
+        });
+
+        for (const cat of categories) {
+            let cmdList = '';
+            cat.commands.forEach(cmd => {
+                cmdList += `║✦ ↳ ${prefix}${cmd}\n`;
+            });
+
+            const desc =
+`╔═[✦ ${cat.name} ✦]═╗
+${cmdList}╚━━━━━━━━━━━━━━━━━━━✦`;
+
             cards.push({
                 header: {
-                    title: `${botName} INFO`,
+                    title: `${cat.name} MENU`,
                     hasMediaAttachment: !!menuImage,
                     ...(menuImage ? { imageMessage: menuImage } : {})
                 },
-                body: { text: infoDesc },
+                body: { text: desc },
                 footer: { text: 'Swipe ➡️' },
                 nativeFlowMessage: {
                     buttons: channelLink ? [{
@@ -166,39 +188,11 @@ module.exports = {
                     }] : []
                 }
             });
+        }
 
-            // Category cards
-            for (const cat of categories) {
-                let cmdList = '';
-                cat.commands.forEach(cmd => {
-                    cmdList += `║✦ ↳ ${prefix}${cmd}\n`;
-                });
-
-                const desc =
-`╔═[✦ ${cat.name} ✦]═╗
-${cmdList}╚━━━━━━━━━━━━━━━━━━━✦`;
-
-                cards.push({
-                    header: {
-                        title: `${cat.name} MENU`,
-                        hasMediaAttachment: !!menuImage,
-                        ...(menuImage ? { imageMessage: menuImage } : {})
-                    },
-                    body: { text: desc },
-                    footer: { text: 'Swipe ➡️' },
-                    nativeFlowMessage: {
-                        buttons: channelLink ? [{
-                            name: 'cta_url',
-                            buttonParamsJson: JSON.stringify({
-                                display_text: '📢 Channel',
-                                url: channelLink
-                            })
-                        }] : []
-                    }
-                });
-            }
-
-            // Send scrollable carousel
+        // ── Try interactive carousel (with 4s guard so it won't hang) ──
+        let sentCarousel = false;
+        try {
             const interactiveMsg = generateWAMessageFromContent(from, {
                 viewOnceMessage: {
                     message: {
@@ -211,46 +205,47 @@ ${cmdList}╚━━━━━━━━━━━━━━━━━━━✦`;
                 }
             }, { quoted: msg });
 
-            await conn.relayMessage(from, interactiveMsg.message, {
-                messageId: interactiveMsg.key.id
-            });
+            await Promise.race([
+                conn.relayMessage(from, interactiveMsg.message, {
+                    messageId: interactiveMsg.key.id
+                }),
+                new Promise((_, reject) =>
+                    setTimeout(() => reject(new Error('relayMessage timeout')), 4000)
+                )
+            ]);
+            sentCarousel = true;
+        } catch (carouselErr) {
+            console.warn('[menu] Carousel relay failed, falling back:', carouselErr.message);
+        }
 
-        } catch (error) {
-            console.error('❌ Menu error:', error.message);
+        if (sentCarousel) return;
 
-            // Fallback: plain text menu (also tries to attach image if available)
-            try {
-                const botName = config.botName || '303-XMD';
-                const prefix = config.prefix || '.';
-                const owner = config.ownerName || 'mr presenter';
-                const categories = loadCategoriesFromFolder();
-
-                let text = `✨ *${botName} MENU* ✨\n\n`;
-                text += `👤 User: ${pushname || 'Unknown'}\n`;
-                text += `👑 Role: ${isOwner ? 'Owner' : 'User'}\n`;
-                text += `⏱️ Runtime: ${runtime(process.uptime())}\n\n`;
-
-                for (const cat of categories) {
-                    text += `╭─「 ${cat.name} 」\n`;
-                    cat.commands.forEach(c => { text += `│ • ${prefix}${c}\n`; });
-                    text += '╰──────────\n\n';
-                }
-                text += `_${footerText} • ${owner}_`;
-
-                const imagePath = getMenuImagePath();
-                if (imagePath && fs.existsSync(imagePath)) {
-                    await conn.sendMessage(from, {
-                        image: fs.readFileSync(imagePath),
-                        caption: text
-                    }, { quoted: msg });
-                } else {
-                    await conn.sendMessage(from, { text }, { quoted: msg });
-                }
-            } catch (e2) {
-                await conn.sendMessage(from, {
-                    text: '❌ Menu failed to load. Please try again.'
-                }, { quoted: msg });
+        // ── Fallback: Same card styling sent as text/image ───
+        try {
+            let text = `✨ *${botName}* ✨\n👑 ${owner}\n\n${infoDesc}\n\n`;
+            for (const cat of categories) {
+                text += `╔═[✦ ${cat.name} ✦]═╗\n`;
+                cat.commands.forEach(cmd => {
+                    text += `║✦ ↳ ${prefix}${cmd}\n`;
+                });
+                text += `╚━━━━━━━━━━━━━━━━━━━✦\n\n`;
             }
+            if (channelLink) text += `📢 Channel: ${channelLink}\n`;
+            text += `_${footerText} • ${owner}_`;
+
+            if (imagePath && fs.existsSync(imagePath)) {
+                await conn.sendMessage(from, {
+                    image: fs.readFileSync(imagePath),
+                    caption: text
+                }, { quoted: msg });
+            } else {
+                await conn.sendMessage(from, { text }, { quoted: msg });
+            }
+        } catch (fallbackErr) {
+            console.error('❌ Menu fallback error:', fallbackErr.message);
+            await conn.sendMessage(from, {
+                text: '❌ Menu failed to load. Please try again.'
+            }, { quoted: msg });
         }
     },
 
