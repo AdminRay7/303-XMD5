@@ -5,7 +5,7 @@ const {
     useMultiFileAuthState,
     DisconnectReason,
     makeCacheableSignalKeyStore,
-    fetchLatestBaileysVersion
+    fetchLatestWaWebVersion
 } = require("@whiskeysockets/baileys");
 const pino = require("pino");
 const express = require("express");
@@ -85,6 +85,25 @@ function killSocket(conn) {
 }
 
 // ─────────────────────────────────────────────────────────────
+//  Socket options (shared between startAccount and pairing)
+// ─────────────────────────────────────────────────────────────
+function buildSocketOptions(version) {
+    const randomHex = crypto.randomBytes(2).toString("hex");
+    return {
+        version,
+        printQRInTerminal: false,
+        logger: pino({ level: "silent" }),
+        browser: ["Ubuntu", "Chrome", "20.0.04", randomHex],
+        syncFullHistory: false,
+        generateHighQualityLinkPreview: true,
+        connectTimeoutMs: 60000,
+        defaultQueryTimeoutMs: 60000,
+        keepAliveIntervalMs: 30000,
+        emitOwnEvents: true
+    };
+}
+
+// ─────────────────────────────────────────────────────────────
 //  Per-account socket starter
 // ─────────────────────────────────────────────────────────────
 async function startAccount(number, isReconnect = false) {
@@ -103,24 +122,15 @@ async function startAccount(number, isReconnect = false) {
     fs.ensureDirSync(sessionPath);
 
     const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
-    const { version } = await fetchLatestBaileysVersion();
-    const randomHex = crypto.randomBytes(2).toString("hex");
+    const { version } = await fetchLatestWaWebVersion();
 
+    const opts = buildSocketOptions(version);
     const conn = makeWASocket({
-        version,
+        ...opts,
         auth: {
             creds: state.creds,
             keys: makeCacheableSignalKeyStore(state.keys, pino({ level: "silent" })),
-        },
-        printQRInTerminal: false,
-        logger: pino({ level: "silent" }),
-        browser: ["Ubuntu", "Chrome", "20.0.04", randomHex],
-        syncFullHistory: false,
-        generateHighQualityLinkPreview: true,
-        connectTimeoutMs: 60000,
-        defaultQueryTimeoutMs: 60000,
-        keepAliveIntervalMs: 30000,
-        emitOwnEvents: true
+        }
     });
 
     const record = {
@@ -176,7 +186,6 @@ async function startAccount(number, isReconnect = false) {
             const code = lastDisconnect?.error?.output?.statusCode;
             console.log(fancy(`❌ Account ${clean} closed (${code || 'unknown'})`));
 
-            // Logged out — stop reconnecting and clean session
             if (code === 401 || code === DisconnectReason.loggedOut) {
                 console.log(fancy(`❌ Account ${clean} logged out — removing session`));
                 accounts.delete(clean);
@@ -184,12 +193,12 @@ async function startAccount(number, isReconnect = false) {
                 return;
             }
 
-            // Conflict (replaced by another session)
             if (code === 440) return;
 
-            // Auto-reconnect with exponential backoff
             record.reconnectAttempts = (record.reconnectAttempts || 0) + 1;
-            const delay = code === 515 ? 2000 : Math.min(5000 * Math.pow(2, record.reconnectAttempts - 1), 60000);
+            const delay = code === 515
+                ? 2000
+                : Math.min(5000 * Math.pow(2, record.reconnectAttempts - 1), 60000);
 
             if (!record.reconnectTimer) {
                 console.log(fancy(`🔄 Account ${clean} reconnecting in ${delay / 1000}s...`));
@@ -230,7 +239,6 @@ async function startAccount(number, isReconnect = false) {
             }
 
             // ── PASS TO PRESENTER ───────────────────────────
-            // Note: don't filter fromMe — presenter handles owner self-messages
             try {
                 const presenter = require("./presenter");
                 await presenter(conn, msg, {
@@ -317,7 +325,7 @@ async function resumeAllSessions() {
 }
 
 // ─────────────────────────────────────────────────────────────
-//  Pairing (matches working bot sequence exactly)
+//  Pairing (Baileys 7.4.0 — permanent fix)
 // ─────────────────────────────────────────────────────────────
 async function pairNewAccount(number) {
     const clean = cleanNumber(number);
@@ -342,33 +350,27 @@ async function pairNewAccount(number) {
         fs.ensureDirSync(sessionPath);
 
         const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
-        const { version } = await fetchLatestBaileysVersion();
-        const randomHex = crypto.randomBytes(2).toString("hex");
+        // 2. Use fetchLatestWaWebVersion (Baileys 7.4.0 also fixes platformId + nonce)
+        const { version } = await fetchLatestWaWebVersion();
         console.log(fancy(`📱 Using WA Web version: ${version.join(".")}`));
 
+        const opts = buildSocketOptions(version);
         const pairSocket = makeWASocket({
-            version,
+            ...opts,
             auth: {
                 creds: state.creds,
                 keys: makeCacheableSignalKeyStore(state.keys, pino({ level: "silent" })),
-            },
-            printQRInTerminal: false,
-            logger: pino({ level: "silent" }),
-            // 2. Correct 4-part browser fingerprint
-            browser: ["Ubuntu", "Chrome", "20.0.04", randomHex],
-            syncFullHistory: false,
-            generateHighQualityLinkPreview: true,
-            connectTimeoutMs: 60000,
-            defaultQueryTimeoutMs: 60000,
-            keepAliveIntervalMs: 30000,
-            emitOwnEvents: true
+            }
         });
 
         pairSocket.ev.on("creds.update", saveCreds);
 
         // 3. Wait for connection === "connecting"
         await new Promise((resolve, reject) => {
-            const timeout = setTimeout(() => reject(new Error("Socket timeout waiting for connection")), 30000);
+            const timeout = setTimeout(
+                () => reject(new Error("Socket timeout waiting for connection")),
+                30000
+            );
             const handler = (u) => {
                 if (u.connection === "connecting") {
                     clearTimeout(timeout);
@@ -389,7 +391,7 @@ async function pairNewAccount(number) {
             pairSocket.ev.on("connection.update", handler);
         });
 
-        // 4. CRITICAL: wait 3 seconds so the handshake fully settles
+        // 4. Wait 3s so the handshake settles (exact pattern from working bot)
         await new Promise((r) => setTimeout(r, 3000));
 
         const code = await pairSocket.requestPairingCode(clean);
@@ -419,7 +421,9 @@ async function pairNewAccount(number) {
             if (u.connection === "close") {
                 finished = true;
                 const statusCode = u.lastDisconnect?.error?.output?.statusCode;
-                console.log(fancy(`❌ Pairing socket closed for ${clean} (code: ${statusCode || 'unknown'})`));
+                console.log(fancy(
+                    `❌ Pairing socket closed for ${clean} (code: ${statusCode || 'unknown'})`
+                ));
                 try { fs.removeSync(sessionPath); } catch {}
                 pairingLocks.delete(clean);
             }
