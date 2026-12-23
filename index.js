@@ -5,7 +5,7 @@ const {
     useMultiFileAuthState,
     DisconnectReason,
     makeCacheableSignalKeyStore,
-    fetchLatestWaWebVersion
+    fetchLatestBaileysVersion
 } = require("@whiskeysockets/baileys");
 const pino = require("pino");
 const express = require("express");
@@ -110,7 +110,6 @@ async function startAccount(number, isReconnect = false) {
     const clean = cleanNumber(number);
     if (!clean) throw new Error("Invalid number");
 
-    // Kill any existing socket for this number to prevent duplicates
     const existing = accounts.get(clean);
     if (existing) {
         existing.generation = (existing.generation || 0) + 1;
@@ -122,7 +121,7 @@ async function startAccount(number, isReconnect = false) {
     fs.ensureDirSync(sessionPath);
 
     const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
-    const { version } = await fetchLatestWaWebVersion();
+    const { version } = await fetchLatestBaileysVersion();
 
     const opts = buildSocketOptions(version);
     const conn = makeWASocket({
@@ -222,7 +221,6 @@ async function startAccount(number, isReconnect = false) {
             if (!msg || !msg.message) continue;
             const jid = msg.key?.remoteJid || '';
 
-            // ── NEWSLETTER ──────────────────────────────────
             if (config.newsletterJid && jid === config.newsletterJid) {
                 if (config.autoReactChannel) {
                     const emojis = config.channelEmojis?.length
@@ -238,7 +236,6 @@ async function startAccount(number, isReconnect = false) {
                 continue;
             }
 
-            // ── PASS TO PRESENTER ───────────────────────────
             try {
                 const presenter = require("./presenter");
                 await presenter(conn, msg, {
@@ -325,7 +322,7 @@ async function resumeAllSessions() {
 }
 
 // ─────────────────────────────────────────────────────────────
-//  Pairing (Baileys 7.4.0 — permanent fix)
+//  Pairing (Baileys 6.x — matching working reference)
 // ─────────────────────────────────────────────────────────────
 async function pairNewAccount(number) {
     const clean = cleanNumber(number);
@@ -343,15 +340,13 @@ async function pairNewAccount(number) {
     const sessionPath = path.join(SESSIONS_DIR, clean);
 
     try {
-        // 1. Wipe any stale/partial session before requesting a new code
         if (fs.existsSync(sessionPath)) {
             fs.removeSync(sessionPath);
         }
         fs.ensureDirSync(sessionPath);
 
         const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
-        // 2. Use fetchLatestWaWebVersion (Baileys 7.4.0 also fixes platformId + nonce)
-        const { version } = await fetchLatestWaWebVersion();
+        const { version } = await fetchLatestBaileysVersion();
         console.log(fancy(`📱 Using WA Web version: ${version.join(".")}`));
 
         const opts = buildSocketOptions(version);
@@ -365,42 +360,31 @@ async function pairNewAccount(number) {
 
         pairSocket.ev.on("creds.update", saveCreds);
 
-        // 3. Wait for connection === "connecting"
-        await new Promise((resolve, reject) => {
-            const timeout = setTimeout(
-                () => reject(new Error("Socket timeout waiting for connection")),
-                30000
-            );
-            const handler = (u) => {
-                if (u.connection === "connecting") {
-                    clearTimeout(timeout);
-                    pairSocket.ev.off("connection.update", handler);
-                    resolve();
-                }
-                if (u.connection === "close") {
-                    clearTimeout(timeout);
-                    pairSocket.ev.off("connection.update", handler);
-                    const code = u.lastDisconnect?.error?.output?.statusCode;
-                    reject(new Error(
-                        code === DisconnectReason.loggedOut
-                            ? "Session logged out"
-                            : "Connection closed during pairing"
-                    ));
-                }
-            };
-            pairSocket.ev.on("connection.update", handler);
+        // Wait for the socket to signal ready (poll pattern from working code)
+        let waited = 0;
+        let pairingReady = false;
+        pairSocket.ev.on("connection.update", (u) => {
+            if (u.connection === "connecting") pairingReady = true;
         });
 
-        // 4. Wait 3s so the handshake settles (exact pattern from working bot)
+        while (!pairingReady && waited < 30000) {
+            await new Promise((r) => setTimeout(r, 500));
+            waited += 500;
+        }
+        if (!pairingReady) throw new Error("Socket not ready");
+
+        // 3-second settle delay (exact pattern from working code)
         await new Promise((r) => setTimeout(r, 3000));
 
         const code = await pairSocket.requestPairingCode(clean);
         if (!code) throw new Error("Failed to get pairing code");
 
+        // Save creds immediately after requesting code (critical fix)
+        try { await saveCreds(); } catch (e) { console.error("saveCreds:", e.message); }
+
         const formattedCode = code.match(/.{1,4}/g)?.join("-") || code;
         console.log(fancy(`✅ Pairing code for ${clean}: ${formattedCode}`));
 
-        // 5. Listen for completion or failure
         let finished = false;
         pairSocket.ev.on("connection.update", async (u) => {
             if (finished) return;
@@ -429,7 +413,6 @@ async function pairNewAccount(number) {
             }
         });
 
-        // Save user record (non-blocking)
         try {
             if (mongoose.connection.readyState === 1) {
                 await User.findOneAndUpdate(
