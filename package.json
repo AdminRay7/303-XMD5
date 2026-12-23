@@ -11,7 +11,7 @@
     "clean": "node -e \"require('fs').rmSync('node_modules',{recursive:true,force:true});require('fs').rmSync('package-lock.json',{force:true})\" && npm install"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "7.4.0",
+    "@whiskeysockets/baileys": "^6.7.9",
     "axios": "^1.7.0",
     "chokidar": "^3.6.0",
     "dotenv": "^16.4.5",
