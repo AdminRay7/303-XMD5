@@ -97,12 +97,10 @@ module.exports = {
             const prefix = config.prefix || '.';
             const owner = config.ownerName || 'mr presenter';
             const version = config.version || '2.0.0';
-            const channelLink = config.channelLink || '';
             const footerText = config.footer || botName;
 
             const categories = loadCategoriesFromFolder();
 
-            // Same info frame & heading
             const infoDesc =
 `╔══[✦${botName}✦]══╗
 ║✦ ↳ *NAME:* 🔥${botName}🔥
@@ -116,7 +114,6 @@ module.exports = {
 
             let text = `✨ *${botName}* ✨\n\n${infoDesc}\n\n`;
 
-            // Same category frames & headings
             for (const cat of categories) {
                 text += `╔═[✦ ${cat.name} ✦]═╗\n`;
                 for (const cmd of cat.commands) {
@@ -125,9 +122,6 @@ module.exports = {
                 text += `╚━━━━━━━━━━━━━━━━━━━✦\n\n`;
             }
 
-            if (channelLink) {
-                text += `📢 *Channel:* ${channelLink}\n`;
-            }
             text += `_${footerText} • ${owner}_`;
 
             const imagePath = getMenuImagePath();
